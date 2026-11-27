@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
+#include <cstdlib>
 #include <cstdint>
 #include <mutex>
 #include <random>
