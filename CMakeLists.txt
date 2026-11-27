@@ -10,7 +10,10 @@ FetchContent_Declare(imgui
   GIT_TAG v1.91.8
   GIT_SHALLOW TRUE
 )
-FetchContent_MakeAvailable(imgui)
+FetchContent_GetProperties(imgui)
+if(NOT imgui_POPULATED)
+  FetchContent_Populate(imgui)
+endif()
 
 add_executable(PixelTrigger WIN32
   src/main.cpp
