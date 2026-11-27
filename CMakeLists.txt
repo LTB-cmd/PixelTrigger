@@ -17,14 +17,14 @@ endif()
 
 add_executable(PixelTrigger WIN32
   src/main.cpp
-  \${imgui_SOURCE_DIR}/imgui.cpp
-  \${imgui_SOURCE_DIR}/imgui_draw.cpp
-  \${imgui_SOURCE_DIR}/imgui_tables.cpp
-  \${imgui_SOURCE_DIR}/imgui_widgets.cpp
-  \${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
-  \${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+  ${imgui_SOURCE_DIR}/imgui.cpp
+  ${imgui_SOURCE_DIR}/imgui_draw.cpp
+  ${imgui_SOURCE_DIR}/imgui_tables.cpp
+  ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
 )
-target_include_directories(PixelTrigger PRIVATE \${imgui_SOURCE_DIR})
+target_include_directories(PixelTrigger PRIVATE ${imgui_SOURCE_DIR})
 target_compile_definitions(PixelTrigger PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(PixelTrigger PRIVATE d3d11 dxgi d3dcompiler user32 gdi32)
 if(MSVC)
