@@ -9,6 +9,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <tchar.h>
 #include <atomic>
@@ -38,6 +39,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "shell32.lib")
 
 // ============================================================================
 //  Settings
@@ -72,6 +74,8 @@ struct Settings {
     int accent = 0;
     float uiScale = 1.0f;
     bool alwaysOnTop = false;
+    bool highlight = true;              // highlight matching pixels in the live view
+    bool beep = false;                  // short system sound on every trigger
 
     Settings() {
         const char* names[4] = { "Red", "Green", "Blue", "Yellow" };
@@ -95,6 +99,13 @@ static std::atomic<int> g_lastColor{-1};
 static std::atomic<int> g_scanMicros{0};
 static std::atomic<long long> g_runStartMs{0};
 static std::atomic<long long> g_lastHitMs{0};
+// live preview (worker -> UI)
+static std::atomic<bool> g_wantPreview{false};
+static std::atomic<int> g_previewHit{-1};
+static std::atomic<long long> g_prevStamp{0};
+static std::mutex g_prevMutex;
+static std::vector<uint32_t> g_prevPixels;
+static int g_prevW = 0, g_prevH = 0;
 
 static long long NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -134,7 +145,8 @@ static bool SaveSettings(const std::string& path, const Settings& s) {
       << "\nout_vk=" << s.outVk << "\nhotkey_vk=" << s.hotkeyVk << "\nhold_vk=" << s.holdVk
       << "\nactivation=" << s.activation << "\nmax_hits=" << s.maxHits << "\nmax_minutes=" << s.maxMinutes
       << "\nwindow_filter=" << s.windowFilter
-      << "\naccent=" << s.accent << "\nui_scale=" << s.uiScale << "\non_top=" << (s.alwaysOnTop ? 1 : 0) << "\n";
+      << "\naccent=" << s.accent << "\nui_scale=" << s.uiScale << "\non_top=" << (s.alwaysOnTop ? 1 : 0)
+      << "\nhighlight=" << (s.highlight ? 1 : 0) << "\nbeep=" << (s.beep ? 1 : 0) << "\n";
     for (int i = 0; i < 4; ++i) {
         const ColorRule& c = s.colors[i];
         f << "c" << i << "_en=" << (c.enabled ? 1 : 0) << "\nc" << i << "_name=" << c.name
@@ -173,7 +185,7 @@ static bool LoadSettings(const std::string& path, Settings& out) {
     I("out_vk", s.outVk); I("hotkey_vk", s.hotkeyVk); I("hold_vk", s.holdVk);
     I("activation", s.activation); I("max_hits", s.maxHits); I("max_minutes", s.maxMinutes);
     S("window_filter", s.windowFilter, sizeof(s.windowFilter));
-    I("accent", s.accent); B("on_top", s.alwaysOnTop);
+    I("accent", s.accent); B("on_top", s.alwaysOnTop); B("highlight", s.highlight); B("beep", s.beep);
     { auto it = kv.find("ui_scale"); if (it != kv.end()) s.uiScale = (float)std::atof(it->second.c_str()); }
     for (int i = 0; i < 4; ++i) {
         const std::string p = "c" + std::to_string(i) + "_";
@@ -294,6 +306,50 @@ static int ScanFrame(const Settings& s, Capturer& cap) {
     return -1;
 }
 
+static void BuildPrepared(const Settings& s, Prepared* pr, bool& any) {
+    any = false;
+    for (int i = 0; i < 4; ++i) {
+        const ColorRule& c = s.colors[i];
+        Prepared& p = pr[i];
+        p.en = c.enabled; p.r = c.r; p.g = c.g; p.b = c.b; p.tol = c.tol; p.mode = c.mode; p.minPix = c.minPixels;
+        p.hT = (float)c.hTol; p.sT = (float)c.sTol; p.vT = (float)c.vTol;
+        RgbToHsv(c.r, c.g, c.b, p.h, p.s, p.v);
+        any = any || p.en;
+    }
+}
+
+// Copies the last captured frame into the shared preview buffer (matches optionally highlighted).
+static void FillPreview(const Settings& s, const Capturer& cap) {
+    if (!cap.bits || cap.w <= 0 || cap.h <= 0) return;
+    Prepared pr[4]; bool any = false;
+    BuildPrepared(s, pr, any);
+    const size_t n = (size_t)cap.w * cap.h;
+    std::vector<uint32_t> buf(n);
+    const uint32_t* src = static_cast<const uint32_t*>(cap.bits);
+    int cnt[4] = { 0, 0, 0, 0 };
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t px = src[i];
+        uint32_t out = 0xFF000000u | (px & 0x00FFFFFFu);
+        if (any) {
+            const int b = px & 255, g = (px >> 8) & 255, r = (px >> 16) & 255;
+            for (int c = 0; c < 4; ++c)
+                if (pr[c].en && PixelMatches(pr[c], r, g, b)) {
+                    ++cnt[c];
+                    if (s.highlight) out = 0xFFFF00FFu;
+                    break;
+                }
+        }
+        buf[i] = out;
+    }
+    int hit = -1;
+    for (int c = 0; c < 4; ++c) if (pr[c].en && cnt[c] >= pr[c].minPix) { hit = c; break; }
+    g_previewHit.store(hit);
+    std::lock_guard<std::mutex> lk(g_prevMutex);
+    g_prevPixels.swap(buf);
+    g_prevW = cap.w; g_prevH = cap.h;
+    g_prevStamp.fetch_add(1);
+}
+
 static void SendKey(int vk, int holdMs) {
     INPUT in{};
     in.type = INPUT_KEYBOARD;
@@ -321,11 +377,20 @@ static void Worker() {
     Capturer cap;
     bool wasRunning = false;
     unsigned long long sessionHits = 0;
+    long long lastPrev = 0;
     while (!g_shutdown.load()) {
         if (!g_running.load()) {
             wasRunning = false;
             g_state.store(0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (g_wantPreview.load()) {          // test mode: scan + preview, never sends keys
+                Settings ps;
+                { std::lock_guard<std::mutex> lock(g_settingsMutex); ps = g_settings; }
+                ScanFrame(ps, cap);
+                FillPreview(ps, cap);
+                std::this_thread::sleep_for(std::chrono::milliseconds(66));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
             continue;
         }
         if (!wasRunning) {
@@ -351,6 +416,7 @@ static void Worker() {
         const int color = ScanFrame(s, cap);
         g_scanMicros.store((int)std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0).count());
+        if (g_wantPreview.load() && NowMs() - lastPrev >= 66) { FillPreview(s, cap); lastPrev = NowMs(); }
 
         if (color >= 0) {
             g_lastColor.store(color);
@@ -361,7 +427,7 @@ static void Worker() {
             const int lo = std::min(s.preMin, s.preMax), hi = std::max(s.preMin, s.preMax);
             std::uniform_int_distribution<int> delay(std::max(0, lo), std::max(0, hi));
             std::this_thread::sleep_for(std::chrono::milliseconds(delay(rng)));
-            if (g_running.load()) SendKey(s.outVk, s.holdMs);
+            if (g_running.load()) { SendKey(s.outVk, s.holdMs); if (s.beep) MessageBeep(MB_OK); }
             std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(s.cooldownMs, 0, 10000)));
             if (s.maxHits > 0 && sessionHits >= (unsigned long long)s.maxHits) g_running = false;
         } else {
@@ -544,6 +610,16 @@ static bool BeginCard(const char* id, const char* title, float w, const char* ri
 static void EndCard() { ImGui::EndChild(); }
 
 static bool PrimaryButton(const char* label, ImVec2 size) {
+    {   // soft glow behind the button
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = size.x > 0 ? size.x : ImGui::GetContentRegionAvail().x;
+        const float h = size.y > 0 ? size.y : ImGui::GetFrameHeight();
+        ImDrawList* gl = ImGui::GetWindowDrawList();
+        for (int k = 1; k <= 5; ++k) {
+            const float e = k * 2.2f * g_U;
+            gl->AddRectFilled(p - ImVec2(e, e), p + ImVec2(w, h) + ImVec2(e, e), U32(g_accent, 0.045f), (9 + k * 2) * g_U);
+        }
+    }
     ImGui::PushStyleColor(ImGuiCol_Button, g_accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Lighten(g_accent, 0.08f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, Lighten(g_accent, -0.08f));
@@ -563,7 +639,7 @@ static bool GhostButton(const char* label, ImVec2 size = ImVec2(0, 0)) {
     return r;
 }
 
-static bool TabButton(const char* label, bool selected) {
+static bool TabButton(const char* label, bool selected, float* outX, float* outW, float* outBottom) {
     ImGui::PushFont(g_fontBold);
     const ImVec2 ts = ImGui::CalcTextSize(label);
     const ImVec2 size(ts.x + 30 * g_U, 36 * g_U);
@@ -577,9 +653,7 @@ static bool TabButton(const char* label, bool selected) {
     dl->AddRect(p, p + size, bd, 11 * g_U, 0, 1.2f);
     dl->AddText(p + ImVec2((size.x - ts.x) * 0.5f, (size.y - ts.y) * 0.5f),
         selected ? U32(g_accent) : IM_COL32(190, 182, 205, 255), label);
-    if (selected)
-        dl->AddRectFilled(ImVec2(p.x + size.x * 0.28f, p.y + size.y + 4 * g_U),
-                          ImVec2(p.x + size.x * 0.72f, p.y + size.y + 6 * g_U), U32(g_accent), 3.f);
+    *outX = p.x; *outW = size.x; *outBottom = p.y + size.y;
     ImGui::PopFont();
     return clicked;
 }
@@ -602,11 +676,22 @@ static bool Toggle(const char* id, bool* v) {
     return changed;
 }
 
+static void SliderFill(int v, int mn, int mx, ImVec4 col) {
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const float frac = mx > mn ? std::clamp((float)(v - mn) / (float)(mx - mn), 0.f, 1.f) : 0.f;
+    const float pad = 10 * g_U, y1 = b.y - 5 * g_U, y0 = y1 - 3 * g_U;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(a.x + pad, y0), ImVec2(b.x - pad, y1), IM_COL32(255, 255, 255, 18), 2.f);
+    if (frac > 0.f)
+        dl->AddRectFilled(ImVec2(a.x + pad, y0), ImVec2(a.x + pad + (b.x - a.x - 2 * pad) * frac, y1), U32(col, 0.9f), 2.f);
+}
+
 static bool SliderRow(const char* label, int* v, int mn, int mx, const char* fmt, const char* tip = nullptr) {
     Label(label);
     ImGui::SetNextItemWidth(-FLT_MIN);
     const std::string id = std::string("##") + label;
     const bool c = ImGui::SliderInt(id.c_str(), v, mn, mx, fmt, ImGuiSliderFlags_AlwaysClamp);
+    SliderFill(*v, mn, mx, g_accent);
     if (tip) Tip(tip);
     return c;
 }
@@ -798,6 +883,69 @@ static void DrawCapturePreview(const Settings& s, float height) {
     Label(info);
 }
 
+static ID3D11Texture2D* g_prevTex = nullptr;
+static ID3D11ShaderResourceView* g_prevSrv = nullptr;
+static int g_prevTexW = 0, g_prevTexH = 0;
+static long long g_prevSeen = 0;
+
+static void ReleasePreviewTexture() {
+    if (g_prevSrv) { g_prevSrv->Release(); g_prevSrv = nullptr; }
+    if (g_prevTex) { g_prevTex->Release(); g_prevTex = nullptr; }
+    g_prevTexW = g_prevTexH = 0;
+}
+
+static void UploadPreview() {
+    std::lock_guard<std::mutex> lk(g_prevMutex);
+    if (g_prevW <= 0 || g_prevH <= 0 || g_prevPixels.size() < (size_t)g_prevW * g_prevH) return;
+    if (g_prevSrv && g_prevStamp.load() == g_prevSeen) return;
+    if (!g_prevTex || g_prevTexW != g_prevW || g_prevTexH != g_prevH) {
+        ReleasePreviewTexture();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = g_prevW; d.Height = g_prevH; d.MipLevels = 1; d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DYNAMIC; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_device->CreateTexture2D(&d, nullptr, &g_prevTex))) return;
+        if (FAILED(g_device->CreateShaderResourceView(g_prevTex, nullptr, &g_prevSrv))) { ReleasePreviewTexture(); return; }
+        g_prevTexW = g_prevW; g_prevTexH = g_prevH;
+    }
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    if (SUCCEEDED(g_context->Map(g_prevTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        for (int y = 0; y < g_prevH; ++y)
+            std::memcpy((BYTE*)ms.pData + (size_t)y * ms.RowPitch, &g_prevPixels[(size_t)y * g_prevW], (size_t)g_prevW * 4);
+        g_context->Unmap(g_prevTex, 0);
+        g_prevSeen = g_prevStamp.load();
+    }
+}
+
+// Live picture of the scanned area. Runs even while stopped (test mode: no keys are sent).
+static void DrawLiveView(Settings& s, float maxH) {
+    UploadPreview();
+    const float W = ImGui::GetContentRegionAvail().x;
+    if (!g_prevSrv) { Label("WAITING FOR THE FIRST FRAME..."); return; }
+    const float aspect = (float)g_prevTexH / (float)g_prevTexW;
+    float w = W, h = w * aspect;
+    if (h > maxH) { h = maxH; w = h / aspect; }
+    const ImVec2 p = ImGui::GetCursorScreenPos() + ImVec2((W - w) * 0.5f, 0);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const int hit = g_previewHit.load();
+    dl->AddRectFilled(p - ImVec2(3, 3), p + ImVec2(w, h) + ImVec2(3, 3), IM_COL32(0, 0, 0, 255), 9 * g_U);
+    dl->AddImageRounded((ImTextureID)(intptr_t)g_prevSrv, p, p + ImVec2(w, h), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 7 * g_U);
+    dl->AddRect(p - ImVec2(3, 3), p + ImVec2(w, h) + ImVec2(3, 3), hit >= 0 ? U32(g_accent) : IM_COL32(255, 255, 255, 40), 9 * g_U, 0, hit >= 0 ? 2.2f : 1.f);
+    ImGui::Dummy(ImVec2(W, h + 4 * g_U));
+    ImGui::AlignTextToFramePadding();
+    Toggle("##hl", &s.highlight);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("HIGHLIGHT MATCHES");
+    Tip("Matching pixels are painted magenta so you can tune tolerance and mode.");
+    const std::string t = hit >= 0 ? std::string("MATCH: ") + s.colors[hit].name : std::string("NO MATCH");
+    ImGui::PushFont(g_fontBold);
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(t.c_str()).x);
+    ImGui::PushStyleColor(ImGuiCol_Text, hit >= 0 ? g_accent : kMuted);
+    ImGui::TextUnformatted(t.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
 static void PageOverview(Settings& s, float W) {
     const float sp = ImGui::GetStyle().ItemSpacing.x;
     Heading("OVERVIEW.", "LIVE STATUS OF YOUR SESSION");
@@ -849,8 +997,7 @@ static void PageOverview(Settings& s, float W) {
         for (int i = 0; i < 60; ++i) {
             const float hh = g_hist[i] > 0 ? std::max(4.f, height * g_hist[i] / mx) : 2.f;
             const ImVec2 a(p.x + i * bw + 1.f, p.y + height - hh), b(p.x + (i + 1) * bw - 1.f, p.y + height);
-            dl->AddRectFilled(a, b, g_hist[i] > 0 ? U32(g_accent) : U32(g_accent, 0.35f), 2.f);
-        }
+            dl->AddRectFilled(a, b, g_hist[i] > 0 ? U32(g_accent) : U32(g_accent, 0.35f), 2.f);        }
         ImGui::Dummy(ImVec2(width, height));
         Label("60 S AGO  ->  NOW");
     }
@@ -908,7 +1055,11 @@ static void PageDetection(Settings& s, float W) {
     }
     EndCard();
     ImGui::SameLine();
-    if (BeginCard("##prev", "PREVIEW", wr)) DrawCapturePreview(s, 230 * g_U);
+    if (BeginCard("##prev", "LIVE VIEW - TEST MODE", wr)) {
+        DrawLiveView(s, 170 * g_U);
+        ImGui::Dummy(ImVec2(0, 4 * g_U));
+        DrawCapturePreview(s, 90 * g_U);
+    }
     EndCard();
 
     if (BeginCard("##act", "ACTIVATION", W)) {
@@ -965,11 +1116,25 @@ static void ColorCard(Settings& s, int i, float w) {
         }
         Tip("Eyedropper: click any pixel on your screen to copy its color.");
         Label(hex);
+        {
+            static const ImVec4 presets[8] = {
+                ImVec4(1.f, 0.f, 0.f, 1.f), ImVec4(0.f, 1.f, 0.f, 1.f), ImVec4(0.f, 0.5f, 1.f, 1.f), ImVec4(1.f, 0.86f, 0.f, 1.f),
+                ImVec4(1.f, 0.f, 1.f, 1.f), ImVec4(1.f, 0.55f, 0.f, 1.f), ImVec4(0.f, 1.f, 1.f, 1.f), ImVec4(1.f, 1.f, 1.f, 1.f) };
+            for (int k = 0; k < 8; ++k) {
+                ImGui::PushID(100 + k);
+                if (ImGui::ColorButton("##p", presets[k], ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoBorder,
+                    ImVec2(24 * g_U, 24 * g_U))) {
+                    c.r = (int)(presets[k].x * 255.f + 0.5f); c.g = (int)(presets[k].y * 255.f + 0.5f); c.b = (int)(presets[k].z * 255.f + 0.5f);
+                }
+                ImGui::PopID();
+                if (k < 7) ImGui::SameLine(0, 6 * g_U);
+            }
+        }
 
         if (ImGui::BeginTable("##rgb", 3, ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##r", &c.r, 0, 255, "R %d", ImGuiSliderFlags_AlwaysClamp);
-            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##g", &c.g, 0, 255, "G %d", ImGuiSliderFlags_AlwaysClamp);
-            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##b", &c.b, 0, 255, "B %d", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##r", &c.r, 0, 255, "R %d", ImGuiSliderFlags_AlwaysClamp); SliderFill(c.r, 0, 255, ImVec4(1.f, 0.30f, 0.35f, 1.f));
+            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##g", &c.g, 0, 255, "G %d", ImGuiSliderFlags_AlwaysClamp); SliderFill(c.g, 0, 255, ImVec4(0.30f, 0.90f, 0.45f, 1.f));
+            ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-FLT_MIN); ImGui::SliderInt("##b", &c.b, 0, 255, "B %d", ImGuiSliderFlags_AlwaysClamp); SliderFill(c.b, 0, 255, ImVec4(0.35f, 0.55f, 1.f, 1.f));
             ImGui::EndTable();
         }
 
@@ -983,6 +1148,15 @@ static void ColorCard(Settings& s, int i, float w) {
         Tip("RGB: each channel may differ by the tolerance.\nHSV: more robust against brightness / glow changes.");
         if (c.mode == 0) {
             SliderRow("TOLERANCE", &c.tol, 0, 120, "+/- %d");
+            {   // shows the darkest and brightest color that still counts as a match
+                const float sw = ImGui::GetContentRegionAvail().x, sh = 8 * g_U;
+                const ImVec2 sp0 = ImGui::GetCursorScreenPos();
+                auto cl = [](int v) { return (int)std::clamp(v, 0, 255); };
+                const ImU32 lo = IM_COL32(cl(c.r - c.tol), cl(c.g - c.tol), cl(c.b - c.tol), 255);
+                const ImU32 hi = IM_COL32(cl(c.r + c.tol), cl(c.g + c.tol), cl(c.b + c.tol), 255);
+                ImGui::GetWindowDrawList()->AddRectFilledMultiColor(sp0, sp0 + ImVec2(sw, sh), lo, hi, hi, lo);
+                ImGui::Dummy(ImVec2(sw, sh));
+            }
         } else if (ImGui::BeginTable("##hsv", 3, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextColumn(); SliderRow("HUE", &c.hTol, 0, 90, "+/- %d deg");
             ImGui::TableNextColumn(); SliderRow("SATURATION", &c.sTol, 0, 100, "+/- %d %%");
@@ -997,7 +1171,10 @@ static void ColorCard(Settings& s, int i, float w) {
 
 static void PageColors(Settings& s, float W) {
     const float sp = ImGui::GetStyle().ItemSpacing.x;
-    Heading("TARGET COLORS.", "UP TO FOUR COLORS, EACH WITH ITS OWN PRECISION");    const float w2 = (W - sp) / 2.f;
+    Heading("TARGET COLORS.", "UP TO FOUR COLORS, EACH WITH ITS OWN PRECISION");
+    if (BeginCard("##live", "LIVE VIEW - TEST MODE (NO KEYS ARE SENT WHILE STOPPED)", W)) DrawLiveView(s, 150 * g_U);
+    EndCard();
+    const float w2 = (W - sp) / 2.f;
     ColorCard(s, 0, w2); ImGui::SameLine(); ColorCard(s, 1, w2);
     ColorCard(s, 2, w2); ImGui::SameLine(); ColorCard(s, 3, w2);
 }
@@ -1127,6 +1304,11 @@ static void PageSettings(Settings& s, float W, HWND hwnd) {
     }
     EndCard();
     if (BeginCard("##gen", "GENERAL", wr)) {
+        ImGui::AlignTextToFramePadding();
+        Toggle("##beep", &s.beep);
+        ImGui::SameLine(); ImGui::TextUnformatted("BEEP ON EVERY TRIGGER");
+        if (GhostButton("OPEN PROFILES FOLDER", ImVec2(-FLT_MIN, 0)))
+            ShellExecuteA(nullptr, "open", g_profileDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         static bool confirm = false;
         if (GhostButton(confirm ? "CLICK AGAIN TO CONFIRM RESET" : "RESET ALL SETTINGS", ImVec2(-FLT_MIN, 0))) {
             if (confirm) { s = Settings(); Toast("Settings reset to defaults"); confirm = false; }
@@ -1135,7 +1317,7 @@ static void PageSettings(Settings& s, float W, HWND hwnd) {
         ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
         ImGui::PushFont(g_fontSmall);
         ImGui::TextWrapped("PixelTrigger v2. Use only where automated input is permitted. "
-                           "Your settings are saved automatically on exit.");
+                           "Your settings are saved automatically on exit. Shortcuts: Ctrl+1..5 switch tabs.");
         ImGui::PopFont();
         ImGui::PopStyleColor();
     }
@@ -1201,6 +1383,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     int tab = 0;
     float lastScale = -1.f; int lastAccent = -1; bool lastTop = false;
     bool hotPrev = false;
+    float pageAlpha = 1.f;
+    float ulx = -1.f, ulw = 0.f;
     bool done = false;
 
     while (!done) {
@@ -1240,9 +1424,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         ImGui::PushFont(g_fontBody);
 
+        pageAlpha = std::min(1.f, pageAlpha + io.DeltaTime * 5.f);
+        g_wantPreview = (tab == 1 || tab == 2);
+        if (io.KeyCtrl)
+            for (int i = 0; i < 5; ++i)
+                if (tab != i && ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + i), false)) {
+                    tab = i; pageAlpha = 0.f; if (i == 4) g_profilesDirty = true;
+                }
+
         // background gradient
         ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(ImVec2(0, 0), io.DisplaySize,
             IM_COL32(26, 14, 34, 255), IM_COL32(20, 12, 30, 255), IM_COL32(9, 7, 14, 255), IM_COL32(11, 8, 17, 255));
+        {   // soft accent glows in the corners
+            ImDrawList* bg = ImGui::GetBackgroundDrawList();
+            auto orb = [&](ImVec2 c, float r, float a) {
+                for (int k = 0; k < 14; ++k)
+                    bg->AddCircleFilled(c, r * (1.f - (float)k / 14.f * 0.85f), U32(g_accent, a * 0.011f), 64);
+            };
+            orb(ImVec2(io.DisplaySize.x * 0.92f, -30 * g_U), 460 * g_U, 1.0f);
+            orb(ImVec2(-40 * g_U, io.DisplaySize.y * 0.96f), 380 * g_U, 0.7f);
+        }
 
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(io.DisplaySize);
@@ -1262,9 +1463,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             ImGui::PopFont();
             ImGui::SameLine(0, 22 * g_U);
             ImGui::SetCursorPosY(y0);
+            float tabX[5] = {}, tabW[5] = {}, tabBottom = 0.f;
             for (int i = 0; i < 5; ++i) {
-                if (TabButton(tabNames[i], tab == i)) { tab = i; if (i == 4) g_profilesDirty = true; }
+                if (TabButton(tabNames[i], tab == i, &tabX[i], &tabW[i], &tabBottom)) {
+                    if (tab != i) { tab = i; pageAlpha = 0.f; if (i == 4) g_profilesDirty = true; }
+                }
                 ImGui::SameLine(0, 8 * g_U);
+            }
+            {   // sliding underline under the active tab
+                if (ulx < 0.f) { ulx = tabX[tab]; ulw = tabW[tab]; }
+                const float k = std::min(1.f, io.DeltaTime * 14.f);
+                ulx += (tabX[tab] - ulx) * k; ulw += (tabW[tab] - ulw) * k;
+                ImDrawList* hdl = ImGui::GetWindowDrawList();
+                hdl->AddRectFilled(ImVec2(ulx + ulw * 0.18f, tabBottom + 3 * g_U), ImVec2(ulx + ulw * 0.82f, tabBottom + 8 * g_U), U32(g_accent, 0.18f), 4.f);
+                hdl->AddRectFilled(ImVec2(ulx + ulw * 0.25f, tabBottom + 4 * g_U), ImVec2(ulx + ulw * 0.75f, tabBottom + 6 * g_U), U32(g_accent), 3.f);
             }
             // right side: status pill + start/stop
             const bool running = g_running.load();
@@ -1282,6 +1494,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 const ImVec2 sz(pillW, 36 * g_U);
                 dl->AddRectFilled(p, p + sz, U32(sc, 0.12f), 18 * g_U);
+                {   // pulse right after a trigger
+                    const long long lh = g_lastHitMs.load();
+                    const float since = lh ? (float)(NowMs() - lh) : 9999.f;
+                    if (since < 600.f) {
+                        const float t = 1.f - since / 600.f, e = 8 * g_U * (1.f - t);
+                        dl->AddRect(p - ImVec2(e, e), p + sz + ImVec2(e, e), U32(sc, 0.65f * t), 18 * g_U + e, 0, 2.f);
+                    }
+                }
                 dl->AddRect(p, p + sz, U32(sc, 0.5f), 18 * g_U, 0, 1.2f);
                 dl->AddCircleFilled(ImVec2(p.x + 18 * g_U, p.y + sz.y * 0.5f), 4.5f * g_U, U32(sc));
                 ImGui::PushFont(g_fontBold);
@@ -1297,11 +1517,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         }
 
         // ---- page ----
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.02f + pageAlpha * 0.98f);
         ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_None);
         {
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-            ImGui::PopStyleColor();
-            ImGui::Dummy(ImVec2(0, 2 * g_U));
+            ImGui::Dummy(ImVec2(0, (2.f + (1.f - pageAlpha) * 16.f) * g_U));
             const float W = ImGui::GetContentRegionAvail().x;
             switch (tab) {
             case 0: PageOverview(s, W); break;
@@ -1313,6 +1532,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             ImGui::Dummy(ImVec2(0, 10 * g_U));
         }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
         ImGui::End();
 
         // toast
@@ -1344,6 +1564,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     g_running = false; g_shutdown = true;
     if (worker.joinable()) worker.join();
     { std::lock_guard<std::mutex> lock(g_settingsMutex); SaveSettings(ProfilePath("_last"), g_settings); }
+    ReleasePreviewTexture();
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     CleanupDeviceD3D(); DestroyWindow(g_hwnd); UnregisterClass(wc.lpszClassName, wc.hInstance);
     return 0;
