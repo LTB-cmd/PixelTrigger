@@ -29,7 +29,7 @@ target_include_directories(PixelTrigger PRIVATE
   ${imgui_SOURCE_DIR}
   ${imgui_SOURCE_DIR}/backends
 )
-target_compile_definitions(PixelTrigger PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+target_compile_definitions(PixelTrigger PRIVATE NOMINMAX _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 target_link_libraries(PixelTrigger PRIVATE d3d11 dxgi user32 gdi32 dwmapi)
 if(MSVC)
   target_compile_options(PixelTrigger PRIVATE /W4 /permissive-)
