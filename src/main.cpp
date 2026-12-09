@@ -10,6 +10,10 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#include <objidl.h>
+#include <winhttp.h>
+#include <unknwn.h>
 #include <d3d11.h>
 #include <tchar.h>
 #include <atomic>
@@ -30,6 +34,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+using std::min;     // GDI+ headers call min/max unqualified (NOMINMAX is set)
+using std::max;
+#include <gdiplus.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx11.h"
@@ -40,6 +51,10 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "windowsapp.lib")
 
 // ============================================================================
 //  Settings
@@ -76,6 +91,18 @@ struct Settings {
     bool alwaysOnTop = false;
     bool highlight = true;              // highlight matching pixels in the live view
     bool beep = false;                  // short system sound on every trigger
+
+    // --- Now Playing overlay module ---
+    bool npEnabled = false;
+    int npAnchor = 1;                   // 0..8 = 3x3 screen grid (row*3+col), 9 = custom (dragged)
+    int npMarginX = 24, npMarginY = 24; // distance from the screen edge (px at 100% DPI)
+    int npCustomX = 100, npCustomY = 100;
+    int npScale = 100;                  // 50..250 %
+    int npOpacity = 100;                // 20..100 %
+    bool npShowPaused = true, npShadow = true, npShowEq = true, npTint = true, npLookup = true;
+    int npAccentMode = 0;               // 0 = Spotify green, 1 = album color, 2 = app accent
+    int npTextR = 255, npTextG = 255, npTextB = 255;
+    int npToggleVk = VK_F9, npPlayVk = 0, npNextVk = 0, npPrevVk = 0, npMuteVk = 0;
 
     Settings() {
         const char* names[4] = { "Red", "Green", "Blue", "Yellow" };
@@ -121,6 +148,12 @@ static void Sanitize(Settings& s) {
     cl(s.outVk, 1, 254); cl(s.hotkeyVk, 1, 254); cl(s.holdVk, 1, 254);
     cl(s.activation, 0, 1); cl(s.maxHits, 0, 100000); cl(s.maxMinutes, 0, 1440);
     cl(s.accent, 0, 4);
+    cl(s.npAnchor, 0, 9); cl(s.npMarginX, 0, 2000); cl(s.npMarginY, 0, 2000);
+    cl(s.npCustomX, -10000, 10000); cl(s.npCustomY, -10000, 10000);
+    cl(s.npScale, 50, 250); cl(s.npOpacity, 20, 100); cl(s.npAccentMode, 0, 2);
+    cl(s.npTextR, 0, 255); cl(s.npTextG, 0, 255); cl(s.npTextB, 0, 255);
+    cl(s.npToggleVk, 0, 254); cl(s.npPlayVk, 0, 254); cl(s.npNextVk, 0, 254);
+    cl(s.npPrevVk, 0, 254); cl(s.npMuteVk, 0, 254);
     s.uiScale = std::clamp(s.uiScale, 0.8f, 1.6f);
     s.windowFilter[sizeof(s.windowFilter) - 1] = 0;
     for (auto& c : s.colors) {
@@ -146,7 +179,18 @@ static bool SaveSettings(const std::string& path, const Settings& s) {
       << "\nactivation=" << s.activation << "\nmax_hits=" << s.maxHits << "\nmax_minutes=" << s.maxMinutes
       << "\nwindow_filter=" << s.windowFilter
       << "\naccent=" << s.accent << "\nui_scale=" << s.uiScale << "\non_top=" << (s.alwaysOnTop ? 1 : 0)
-      << "\nhighlight=" << (s.highlight ? 1 : 0) << "\nbeep=" << (s.beep ? 1 : 0) << "\n";
+      << "\nhighlight=" << (s.highlight ? 1 : 0) << "\nbeep=" << (s.beep ? 1 : 0)
+      << "\nnp_enabled=" << (s.npEnabled ? 1 : 0) << "\nnp_anchor=" << s.npAnchor
+      << "\nnp_mx=" << s.npMarginX << "\nnp_my=" << s.npMarginY
+      << "\nnp_cx=" << s.npCustomX << "\nnp_cy=" << s.npCustomY
+      << "\nnp_scale=" << s.npScale << "\nnp_opacity=" << s.npOpacity
+      << "\nnp_paused=" << (s.npShowPaused ? 1 : 0) << "\nnp_shadow=" << (s.npShadow ? 1 : 0)
+      << "\nnp_eq=" << (s.npShowEq ? 1 : 0) << "\nnp_tint=" << (s.npTint ? 1 : 0)
+      << "\nnp_lookup=" << (s.npLookup ? 1 : 0) << "\nnp_accent=" << s.npAccentMode
+      << "\nnp_tr=" << s.npTextR << "\nnp_tg=" << s.npTextG << "\nnp_tb=" << s.npTextB
+      << "\nnp_k_toggle=" << s.npToggleVk << "\nnp_k_play=" << s.npPlayVk
+      << "\nnp_k_next=" << s.npNextVk << "\nnp_k_prev=" << s.npPrevVk << "\nnp_k_mute=" << s.npMuteVk
+      << "\n";
     for (int i = 0; i < 4; ++i) {
         const ColorRule& c = s.colors[i];
         f << "c" << i << "_en=" << (c.enabled ? 1 : 0) << "\nc" << i << "_name=" << c.name
@@ -186,6 +230,14 @@ static bool LoadSettings(const std::string& path, Settings& out) {
     I("activation", s.activation); I("max_hits", s.maxHits); I("max_minutes", s.maxMinutes);
     S("window_filter", s.windowFilter, sizeof(s.windowFilter));
     I("accent", s.accent); B("on_top", s.alwaysOnTop); B("highlight", s.highlight); B("beep", s.beep);
+    B("np_enabled", s.npEnabled); I("np_anchor", s.npAnchor);
+    I("np_mx", s.npMarginX); I("np_my", s.npMarginY); I("np_cx", s.npCustomX); I("np_cy", s.npCustomY);
+    I("np_scale", s.npScale); I("np_opacity", s.npOpacity);
+    B("np_paused", s.npShowPaused); B("np_shadow", s.npShadow); B("np_eq", s.npShowEq);
+    B("np_tint", s.npTint); B("np_lookup", s.npLookup); I("np_accent", s.npAccentMode);
+    I("np_tr", s.npTextR); I("np_tg", s.npTextG); I("np_tb", s.npTextB);
+    I("np_k_toggle", s.npToggleVk); I("np_k_play", s.npPlayVk); I("np_k_next", s.npNextVk);
+    I("np_k_prev", s.npPrevVk); I("np_k_mute", s.npMuteVk);
     { auto it = kv.find("ui_scale"); if (it != kv.end()) s.uiScale = (float)std::atof(it->second.c_str()); }
     for (int i = 0; i < 4; ++i) {
         const std::string p = "c" + std::to_string(i) + "_";
@@ -503,6 +555,564 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 }
 
 // ============================================================================
+//  Now Playing module: SMTC polling (any media player) + click-through overlay
+// ============================================================================
+namespace wmc = winrt::Windows::Media::Control;
+namespace wss = winrt::Windows::Storage::Streams;
+
+struct MediaInfo {
+    bool hasSession = false, playing = false;
+    std::wstring title, artist, album, app;
+    double posSec = 0, durSec = 0;       // position at the moment stampMs was taken
+    long long stampMs = 0;
+    std::vector<uint8_t> art;            // encoded image (png/jpg) - only filled when it changed
+    unsigned artVer = 0;
+};
+static std::mutex g_mediaMutex;
+static MediaInfo g_media;
+static std::atomic<bool> g_npWanted{false};   // module enabled -> poll the media session
+static std::atomic<bool> g_npLookup{true};    // allow the online album-art fallback
+static std::atomic<bool> g_ovDemo{false};     // show a demo card (position preview)
+static std::atomic<bool> g_ovDragPending{false};
+static std::atomic<int> g_ovDragX{0}, g_ovDragY{0};
+static std::string g_cacheDir;
+
+static std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+static std::string UrlEncode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+        else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+    }
+    return o;
+}
+
+static bool HttpGet(const std::wstring& url, std::vector<uint8_t>& out) {
+    out.clear();
+    wchar_t host[256] = {}, path[2048] = {}, extra[2048] = {};
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2048;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+    HINTERNET ses = WinHttpOpen(L"PixelTrigger/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    WinHttpSetTimeouts(ses, 3000, 3000, 4000, 6000);
+    bool ok = false;
+    HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
+    if (con) {
+        const std::wstring full = std::wstring(path) + extra;
+        HINTERNET req = WinHttpOpenRequest(con, L"GET", full.c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+        if (req) {
+            if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD status = 0, sz = sizeof(status);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+                if (status == 200) {
+                    ok = true;
+                    for (;;) {
+                        DWORD avail = 0;
+                        if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+                        const size_t old = out.size();
+                        if (old + avail > 6u * 1024u * 1024u) { ok = false; break; }
+                        out.resize(old + avail);
+                        DWORD rd = 0;
+                        if (!WinHttpReadData(req, out.data() + old, avail, &rd)) { ok = false; break; }
+                        out.resize(old + rd);
+                    }
+                }
+            }
+            WinHttpCloseHandle(req);
+        }
+        WinHttpCloseHandle(con);
+    }
+    WinHttpCloseHandle(ses);
+    return ok && !out.empty();
+}
+
+// Album-art fallback: iTunes Search API (no key), cached on disk.
+static std::vector<uint8_t> LookupArt(const std::wstring& artist, const std::wstring& title) {
+    std::vector<uint8_t> img;
+    if (title.empty()) return img;
+    const std::string key = ToUtf8(artist + L" " + title);
+    const std::string cacheFile = g_cacheDir + "\\" + std::to_string(std::hash<std::string>{}(key)) + ".img";
+    {
+        std::ifstream f(cacheFile, std::ios::binary);
+        if (f) {
+            img.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            if (!img.empty()) return img;
+        }
+    }
+    std::vector<uint8_t> body;
+    const std::wstring url = L"https://itunes.apple.com/search?media=music&entity=song&limit=1&term=" + FromUtf8(UrlEncode(key));
+    if (!HttpGet(url, body)) return std::vector<uint8_t>();
+    const std::string js(body.begin(), body.end());
+    size_t p = js.find("\"artworkUrl100\":\"");
+    if (p == std::string::npos) return std::vector<uint8_t>();
+    p += 17;
+    const size_t e = js.find('"', p);
+    if (e == std::string::npos) return std::vector<uint8_t>();
+    std::string art = js.substr(p, e - p);
+    const size_t q = art.find("100x100");
+    if (q != std::string::npos) art.replace(q, 7, "300x300");
+    if (!HttpGet(FromUtf8(art), img)) return std::vector<uint8_t>();
+    std::ofstream o(cacheFile, std::ios::binary);
+    o.write(reinterpret_cast<const char*>(img.data()), (std::streamsize)img.size());
+    return img;
+}
+
+static std::vector<uint8_t> ReadThumb(const wss::IRandomAccessStreamReference& ref) {
+    std::vector<uint8_t> out;
+    if (!ref) return out;
+    auto stream = ref.OpenReadAsync().get();
+    const uint64_t size = stream.Size();
+    if (size == 0 || size > 8u * 1024u * 1024u) return out;
+    wss::DataReader reader(stream.GetInputStreamAt(0));
+    reader.LoadAsync((uint32_t)size).get();
+    out.resize((size_t)size);
+    reader.ReadBytes(winrt::array_view<uint8_t>(out));
+    return out;
+}
+
+// Polls the OS media session (System Media Transport Controls) once per second.
+static void MediaWorker() {
+    try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+    wmc::GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
+    std::wstring lastKey;
+    std::vector<uint8_t> lastArt;
+    unsigned artVer = 0;
+    int thumbRetries = 0;
+    while (!g_shutdown.load()) {
+        if (!g_npWanted.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(250)); continue; }
+        try {
+            if (!mgr) mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            auto sess = mgr.GetCurrentSession();
+            MediaInfo mi;
+            if (sess) {
+                mi.hasSession = true;
+                mi.app = sess.SourceAppUserModelId().c_str();
+                auto pb = sess.GetPlaybackInfo();
+                mi.playing = pb.PlaybackStatus() == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                auto tl = sess.GetTimelineProperties();
+                const double start = std::chrono::duration<double>(tl.StartTime()).count();
+                const double end = std::chrono::duration<double>(tl.EndTime()).count();
+                double pos = std::chrono::duration<double>(tl.Position()).count();
+                mi.durSec = std::max(0.0, end - start);
+                if (mi.playing) {   // the reported position is as of LastUpdatedTime
+                    const double el = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
+                    if (el > 0 && el < 3600) pos += el;
+                }
+                mi.posSec = mi.durSec > 0 ? std::clamp(pos, 0.0, mi.durSec) : std::max(0.0, pos);
+                mi.stampMs = NowMs();
+                auto props = sess.TryGetMediaPropertiesAsync().get();
+                mi.title = props.Title().c_str();
+                mi.artist = props.Artist().c_str();
+                mi.album = props.AlbumTitle().c_str();
+                const std::wstring key = mi.app + L"|" + mi.artist + L"|" + mi.title + L"|" + mi.album;
+                if (key != lastKey) {
+                    lastKey = key;
+                    thumbRetries = 0;
+                    lastArt = ReadThumb(props.Thumbnail());
+                    ++artVer;
+                    mi.art = lastArt; mi.artVer = artVer;
+                    { std::lock_guard<std::mutex> lk(g_mediaMutex); g_media = mi; }   // show text right away
+                    if (lastArt.empty() && g_npLookup.load() && !mi.title.empty()) {
+                        std::vector<uint8_t> found = LookupArt(mi.artist, mi.title);
+                        if (!found.empty()) { lastArt = std::move(found); ++artVer; }
+                    }
+                } else if (lastArt.empty() && thumbRetries < 5) {   // some players deliver the cover a moment later
+                    ++thumbRetries;
+                    std::vector<uint8_t> t = ReadThumb(props.Thumbnail());
+                    if (!t.empty()) { lastArt = std::move(t); ++artVer; }
+                }
+                mi.art = lastArt; mi.artVer = artVer;
+            }
+            { std::lock_guard<std::mutex> lk(g_mediaMutex); g_media = std::move(mi); }
+        } catch (...) {
+            mgr = nullptr;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+}
+
+// Media keys are synthesised, so they control whatever the OS media session is playing.
+static void SendMediaKey(WORD vk) {
+    INPUT in[2] = {};
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk; in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    in[1] = in[0]; in[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+// ---- overlay window (layered, per-pixel alpha, topmost, click-through) ----
+static const float kCardW = 420.f, kCardH = 120.f, kPad = 20.f;   // logical units (kPad = shadow margin)
+
+struct OverlayState {
+    HWND hwnd = nullptr;
+    HDC memDC = nullptr; HBITMAP dib = nullptr; HGDIOBJ oldBmp = nullptr; void* bits = nullptr;
+    int pw = 0, ph = 0;
+    Gdiplus::Bitmap* art = nullptr;
+    unsigned artVer = 0xFFFFFFFFu;
+    float tintR = 40, tintG = 40, tintB = 64;      // average color of the cover
+    float vivR = 29, vivG = 185, vivB = 84;        // most vivid color of the cover
+    float fade = 0.f, marq = 0.f;
+    bool shown = false, interactive = false;
+    long long lastDraw = 0, lastTop = 0;
+    std::wstring lastTitle;
+};
+static OverlayState g_ov;
+
+static LRESULT CALLBACK OvWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_NCHITTEST: return g_ov.interactive ? HTCAPTION : HTTRANSPARENT;   // Alt held: draggable
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_EXITSIZEMOVE: {
+        RECT r; GetWindowRect(h, &r);
+        g_ovDragX = r.left; g_ovDragY = r.top; g_ovDragPending = true;
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static void OverlayCreate(HINSTANCE hi) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc); wc.lpfnWndProc = OvWndProc; wc.hInstance = hi;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"PixelTriggerOverlay";
+    RegisterClassExW(&wc);
+    g_ov.hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        wc.lpszClassName, L"PixelTrigger Now Playing", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
+    g_ov.memDC = CreateCompatibleDC(nullptr);
+}
+
+static void OvReleaseDib() {
+    if (g_ov.memDC && g_ov.oldBmp) SelectObject(g_ov.memDC, g_ov.oldBmp);
+    if (g_ov.dib) DeleteObject(g_ov.dib);
+    g_ov.dib = nullptr; g_ov.oldBmp = nullptr; g_ov.bits = nullptr; g_ov.pw = g_ov.ph = 0;
+}
+static bool OvEnsureDib(int pw, int ph) {
+    if (g_ov.dib && g_ov.pw == pw && g_ov.ph == ph) return true;
+    OvReleaseDib();
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    HDC sdc = GetDC(nullptr);
+    g_ov.dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &g_ov.bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!g_ov.dib || !g_ov.bits) { OvReleaseDib(); return false; }
+    g_ov.oldBmp = SelectObject(g_ov.memDC, g_ov.dib);
+    g_ov.pw = pw; g_ov.ph = ph;
+    return true;
+}
+
+static void OverlayDestroy() {
+    if (g_ov.hwnd) DestroyWindow(g_ov.hwnd);
+    g_ov.hwnd = nullptr;
+    OvReleaseDib();
+    if (g_ov.memDC) DeleteDC(g_ov.memDC);
+    g_ov.memDC = nullptr;
+    delete g_ov.art; g_ov.art = nullptr;
+}
+
+static Gdiplus::Color OvC(int a, int r, int g, int b) {
+    return Gdiplus::Color((BYTE)std::clamp(a, 0, 255), (BYTE)std::clamp(r, 0, 255), (BYTE)std::clamp(g, 0, 255), (BYTE)std::clamp(b, 0, 255));
+}
+
+// Decodes the cover and derives a tint (average) and accent (most vivid) color from it.
+static void OvSetArt(const std::vector<uint8_t>& bytes) {
+    delete g_ov.art; g_ov.art = nullptr;
+    g_ov.tintR = 40; g_ov.tintG = 40; g_ov.tintB = 64;
+    g_ov.vivR = 29; g_ov.vivG = 185; g_ov.vivB = 84;
+    if (bytes.empty()) return;
+    IStream* st = SHCreateMemStream(bytes.data(), (UINT)bytes.size());
+    if (!st) return;
+    Gdiplus::Bitmap* srcBmp = Gdiplus::Bitmap::FromStream(st);
+    if (srcBmp && srcBmp->GetLastStatus() == Gdiplus::Ok && srcBmp->GetWidth() > 0 && srcBmp->GetHeight() > 0) {
+        const int w = (int)srcBmp->GetWidth(), h = (int)srcBmp->GetHeight(), side = std::min(w, h);
+        Gdiplus::Bitmap* copy = new Gdiplus::Bitmap(256, 256, PixelFormat32bppPARGB);
+        {
+            Gdiplus::Graphics gc(copy);
+            gc.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            gc.DrawImage(srcBmp, Gdiplus::Rect(0, 0, 256, 256), (w - side) / 2, (h - side) / 2, side, side, Gdiplus::UnitPixel);
+        }
+        Gdiplus::Bitmap small(8, 8, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics gs(&small);
+            gs.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+            gs.DrawImage(copy, Gdiplus::Rect(0, 0, 8, 8), 0, 0, 256, 256, Gdiplus::UnitPixel);
+        }
+        float sr = 0, sg = 0, sb = 0, best = -1.f, vr = 0, vg = 0, vb = 0;
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                Gdiplus::Color c; small.GetPixel(x, y, &c);
+                const float r = c.GetR(), g = c.GetG(), b = c.GetB();
+                sr += r; sg += g; sb += b;
+                const float mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
+                const float score = (mx > 0 ? (mx - mn) / mx : 0.f) * (0.35f + 0.65f * mx / 255.f);
+                if (score > best) { best = score; vr = r; vg = g; vb = b; }
+            }
+        g_ov.tintR = sr / 64.f; g_ov.tintG = sg / 64.f; g_ov.tintB = sb / 64.f;
+        if (best < 0.12f) { vr = g_ov.tintR; vg = g_ov.tintG; vb = g_ov.tintB; }   // grey cover
+        const float mx = std::max({ vr, vg, vb });
+        const float boost = mx > 1.f && mx < 190.f ? 190.f / mx : 1.f;            // keep the accent readable
+        g_ov.vivR = std::min(255.f, vr * boost); g_ov.vivG = std::min(255.f, vg * boost); g_ov.vivB = std::min(255.f, vb * boost);
+        g_ov.art = copy;
+    }
+    delete srcBmp;
+    st->Release();
+}
+
+static void OvRoundRect(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
+    const float d = std::min(r * 2.f, std::min(w, h));
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+static Gdiplus::FontFamily* OvFamily() {
+    static Gdiplus::FontFamily* f = nullptr;
+    if (!f) {
+        f = new Gdiplus::FontFamily(L"Sora");                 // used when installed
+        if (!f->IsAvailable()) { delete f; f = new Gdiplus::FontFamily(L"Segoe UI"); }
+    }
+    return f;
+}
+
+static std::wstring OvTime(double sec) {
+    const int s = (int)std::max(0.0, sec);
+    wchar_t b[32];
+    std::swprintf(b, 32, L"%d:%02d", s / 60, s % 60);
+    return b;
+}
+
+static void OvRender(Gdiplus::Graphics& g, const Settings& s, const MediaInfo& m, double pos, float t,
+                     bool useArt, Gdiplus::Color accent) {
+    using namespace Gdiplus;
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.Clear(Color(0, 0, 0, 0));
+
+    const float cx = kPad, cy = kPad, cw = kCardW, ch = kCardH, R = 22.f;
+    if (s.npShadow) {
+        for (int i = 10; i >= 1; --i) {
+            const float e = i * 1.8f;
+            GraphicsPath sp; OvRoundRect(sp, cx - e, cy - e + 6.f, cw + 2 * e, ch + 2 * e, R + e);
+            SolidBrush sb(Color(8, 0, 0, 0)); g.FillPath(&sb, &sp);
+        }
+    }
+    // card background (tinted by the cover)
+    GraphicsPath card; OvRoundRect(card, cx, cy, cw, ch, R);
+    const bool tint = s.npTint && useArt && g_ov.art;
+    const Color c1 = tint ? OvC(244, (int)(14 + g_ov.tintR * 0.42f), (int)(14 + g_ov.tintG * 0.42f), (int)(16 + g_ov.tintB * 0.42f)) : OvC(244, 22, 22, 28);
+    const Color c2 = tint ? OvC(244, (int)(10 + g_ov.tintR * 0.16f), (int)(10 + g_ov.tintG * 0.16f), (int)(12 + g_ov.tintB * 0.16f)) : OvC(244, 14, 14, 18);
+    { LinearGradientBrush bg(PointF(cx, cy), PointF(cx + cw, cy + ch), c1, c2); g.FillPath(&bg, &card); }
+    { Pen bd(Color(36, 255, 255, 255), 1.f); g.DrawPath(&bd, &card); }
+
+    // cover
+    const float ax = cx + 16.f, ay = cy + 20.f, as = 80.f;
+    GraphicsPath ap; OvRoundRect(ap, ax, ay, as, as, 14.f);
+    FontFamily* ff = OvFamily();
+    if (useArt && g_ov.art) {
+        g.SetClip(&ap);
+        g.DrawImage(g_ov.art, RectF(ax, ay, as, as));
+        g.ResetClip();
+        Pen ab(Color(30, 255, 255, 255), 1.f); g.DrawPath(&ab, &ap);
+    } else {
+        LinearGradientBrush ph(RectF(ax, ay, as, as), Color(255, 62, 62, 84), Color(255, 30, 30, 46), 45.f);
+        g.FillPath(&ph, &ap);
+        Font fn(ff, 38.f, FontStyleBold, UnitPixel);
+        StringFormat cf; cf.SetAlignment(StringAlignmentCenter); cf.SetLineAlignment(StringAlignmentCenter);
+        SolidBrush nb(Color(120, 255, 255, 255));
+        g.DrawString(L"♪", -1, &fn, RectF(ax, ay, as, as), &cf, &nb);
+    }
+
+    const float tx = ax + as + 16.f, tw = cx + cw - 18.f - tx;
+    const Color txt = OvC(255, s.npTextR, s.npTextG, s.npTextB);
+    SolidBrush tb(txt), mb(OvC(170, s.npTextR, s.npTextG, s.npTextB)), ab(accent);
+    Font fTitle(ff, 17.f, FontStyleBold, UnitPixel), fSub(ff, 13.f, FontStyleRegular, UnitPixel);
+    Font fTiny(ff, 10.f, FontStyleBold, UnitPixel), fTime(ff, 11.f, FontStyleRegular, UnitPixel);
+
+    // title (marquee when too wide)
+    {
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(sf.GetFormatFlags() | StringFormatFlagsNoWrap);
+        const std::wstring title = m.title.empty() ? std::wstring(L"Unknown title") : m.title;
+        RectF meas; g.MeasureString(title.c_str(), -1, &fTitle, PointF(0, 0), &sf, &meas);
+        const float ty = cy + 14.f;
+        if (meas.Width <= tw) {
+            g.DrawString(title.c_str(), -1, &fTitle, PointF(tx, ty), &sf, &tb);
+        } else {
+            const float gap = 44.f, period = meas.Width + gap;
+            const float off = std::fmod(std::max(0.f, g_ov.marq - 1.5f) * 45.f, period);
+            g.SetClip(RectF(tx, ty - 2.f, tw, 26.f));
+            g.DrawString(title.c_str(), -1, &fTitle, PointF(tx - off, ty), &sf, &tb);
+            g.DrawString(title.c_str(), -1, &fTitle, PointF(tx - off + period, ty), &sf, &tb);
+            g.ResetClip();
+        }
+    }
+    // artist
+    {
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
+        sf.SetTrimming(StringTrimmingEllipsisCharacter);
+        const std::wstring& sub = !m.artist.empty() ? m.artist : m.album;
+        g.DrawString(sub.c_str(), -1, &fSub, RectF(tx, cy + 38.f, tw, 18.f), &sf, &mb);
+    }
+    // equalizer + state label
+    {
+        float lx = tx;
+        if (s.npShowEq) {
+            for (int i = 0; i < 4; ++i) {
+                const float h = m.playing ? 3.f + 9.f * (0.5f + 0.5f * std::sin(t * (6.f + i * 1.9f) + i * 1.3f)) : 3.f;
+                GraphicsPath bp; OvRoundRect(bp, tx + i * 5.f, cy + 72.f - h, 3.f, h, 1.5f);
+                g.FillPath(&ab, &bp);
+            }
+            lx = tx + 24.f;
+        }
+        StringFormat sf(StringFormat::GenericTypographic());
+        g.DrawString(m.playing ? L"NOW PLAYING" : L"PAUSED", -1, &fTiny, PointF(lx, cy + 62.f), &sf, &ab);
+    }
+    // progress bar + times
+    {
+        const float by = cy + 84.f, bh = 5.f;
+        GraphicsPath tr; OvRoundRect(tr, tx, by, tw, bh, 2.5f);
+        SolidBrush trk(Color(48, 255, 255, 255)); g.FillPath(&trk, &tr);
+        const float frac = m.durSec > 0 ? (float)std::clamp(pos / m.durSec, 0.0, 1.0) : 0.f;
+        if (frac > 0.f) {
+            GraphicsPath fp; OvRoundRect(fp, tx, by, std::max(bh, tw * frac), bh, 2.5f);
+            g.FillPath(&ab, &fp);
+        }
+        if (m.durSec > 0) { SolidBrush kb(Color(255, 255, 255, 255)); g.FillEllipse(&kb, tx + tw * frac - 4.5f, by + 2.5f - 4.5f, 9.f, 9.f); }
+        StringFormat sl(StringFormat::GenericTypographic());
+        g.DrawString(OvTime(pos).c_str(), -1, &fTime, PointF(tx, cy + 93.f), &sl, &mb);
+        if (m.durSec > 0) {
+            StringFormat sr(StringFormat::GenericTypographic()); sr.SetAlignment(StringAlignmentFar);
+            g.DrawString(OvTime(m.durSec).c_str(), -1, &fTime, RectF(tx, cy + 93.f, tw, 14.f), &sr, &mb);
+        }
+    }
+}
+
+// Called once per UI frame. Cheap when hidden; draws at ~30 fps while visible.
+static void OverlayTick(const Settings& s, float dt, float dpi, const ImVec4& appAccent) {
+    if (!g_ov.hwnd) return;
+    const bool demo = g_ovDemo.load();
+    MediaInfo m;
+    {
+        std::lock_guard<std::mutex> lk(g_mediaMutex);
+        m.hasSession = g_media.hasSession; m.playing = g_media.playing;
+        m.title = g_media.title; m.artist = g_media.artist; m.album = g_media.album;
+        m.posSec = g_media.posSec; m.durSec = g_media.durSec; m.stampMs = g_media.stampMs;
+        m.artVer = g_media.artVer;
+        if (g_media.artVer != g_ov.artVer) m.art = g_media.art;
+    }
+    if (m.artVer != g_ov.artVer) { OvSetArt(m.art); g_ov.artVer = m.artVer; }
+    const long long now = NowMs();
+    if (demo) {
+        m.hasSession = true; m.playing = true;
+        m.title = L"Hardstyle Anthem (Demo Card)"; m.artist = L"PixelTrigger";
+        m.durSec = 214; m.posSec = std::fmod(now / 1000.0, 214.0); m.stampMs = now;
+    }
+    const bool want = demo || (s.npEnabled && m.hasSession && (m.playing || s.npShowPaused));
+    g_ov.fade = std::clamp(g_ov.fade + (want ? dt : -dt) * 5.f, 0.f, 1.f);
+    if (g_ov.fade <= 0.001f) {
+        if (g_ov.shown) { ShowWindow(g_ov.hwnd, SW_HIDE); g_ov.shown = false; g_ov.interactive = false; }
+        return;
+    }
+    const bool animating = m.playing || g_ov.fade < 1.f;
+    if (g_ov.shown && now - g_ov.lastDraw < (animating ? 33 : 200)) return;
+    g_ov.lastDraw = now;
+    if (m.title != g_ov.lastTitle) { g_ov.lastTitle = m.title; g_ov.marq = 0.f; }
+    g_ov.marq += animating ? 0.033f : 0.2f;
+
+    double pos = m.posSec;
+    if (m.playing) pos += (now - m.stampMs) / 1000.0;
+    if (m.durSec > 0) pos = std::min(pos, m.durSec);
+
+    const float sc = dpi * s.npScale / 100.f;
+    const int pw = (int)std::ceil((kCardW + 2 * kPad) * sc), ph = (int)std::ceil((kCardH + 2 * kPad) * sc);
+    if (!OvEnsureDib(pw, ph)) return;
+
+    Gdiplus::Color accent = s.npAccentMode == 0 ? OvC(255, 29, 185, 84)
+        : s.npAccentMode == 1 ? OvC(255, (int)g_ov.vivR, (int)g_ov.vivG, (int)g_ov.vivB)
+        : OvC(255, (int)(appAccent.x * 255.f), (int)(appAccent.y * 255.f), (int)(appAccent.z * 255.f));
+    if (demo) accent = s.npAccentMode == 2 ? accent : OvC(255, 29, 185, 84);
+    {
+        Gdiplus::Bitmap bmp(pw, ph, pw * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(g_ov.bits));
+        Gdiplus::Graphics g(&bmp);
+        g.ScaleTransform(sc, sc);
+        OvRender(g, s, m, pos, (float)(now % 100000) / 1000.f, !demo, accent);
+    }
+
+    // position on the primary monitor
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    GetMonitorInfo(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
+    const RECT mr = mi.rcMonitor;
+    const int cardW = (int)(kCardW * sc), cardH = (int)(kCardH * sc), pad = (int)(kPad * sc);
+    const int mx = (int)(s.npMarginX * dpi), my = (int)(s.npMarginY * dpi);
+    int x, y, row = 0;
+    if (s.npAnchor == 9) { x = s.npCustomX; y = s.npCustomY; }
+    else {
+        const int col = s.npAnchor % 3; row = s.npAnchor / 3;
+        const int cardX = col == 0 ? mr.left + mx : col == 1 ? (mr.left + mr.right - cardW) / 2 : mr.right - mx - cardW;
+        const int cardY = row == 0 ? mr.top + my : row == 1 ? (mr.top + mr.bottom - cardH) / 2 : mr.bottom - my - cardH;
+        x = cardX - pad; y = cardY - pad;
+    }
+    x = std::clamp(x, (int)mr.left - pad, std::max((int)mr.left - pad, (int)mr.right - pw + pad));
+    y = std::clamp(y, (int)mr.top - pad, std::max((int)mr.top - pad, (int)mr.bottom - ph + pad));
+    const float ease = g_ov.fade * g_ov.fade * (3.f - 2.f * g_ov.fade);
+    y += (int)((1.f - ease) * 14.f * sc * (row == 0 ? -1.f : 1.f));
+
+    // Alt + cursor over the card: become draggable, otherwise stay fully click-through
+    {
+        const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        POINT cp; GetCursorPos(&cp);
+        RECT wr; GetWindowRect(g_ov.hwnd, &wr);
+        const bool wantInt = g_ov.shown && alt && PtInRect(&wr, cp);
+        if (wantInt != g_ov.interactive) {
+            g_ov.interactive = wantInt;
+            LONG_PTR ex = GetWindowLongPtr(g_ov.hwnd, GWL_EXSTYLE);
+            if (wantInt) ex &= ~(LONG_PTR)WS_EX_TRANSPARENT; else ex |= WS_EX_TRANSPARENT;
+            SetWindowLongPtr(g_ov.hwnd, GWL_EXSTYLE, ex);
+            SetWindowPos(g_ov.hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    POINT dst{ x, y }, srcPt{ 0, 0 };
+    SIZE sz{ pw, ph };
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER; bf.AlphaFormat = AC_SRC_ALPHA;
+    bf.SourceConstantAlpha = (BYTE)std::clamp((int)(255.f * s.npOpacity / 100.f * ease), 0, 255);
+    if (!g_ov.shown) { ShowWindow(g_ov.hwnd, SW_SHOWNOACTIVATE); g_ov.shown = true; }
+    UpdateLayeredWindow(g_ov.hwnd, nullptr, &dst, &sz, g_ov.memDC, &srcPt, 0, &bf, ULW_ALPHA);
+    if (now - g_ov.lastTop > 1500) {      // games sometimes steal the topmost slot: reassert it
+        g_ov.lastTop = now;
+        SetWindowPos(g_ov.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+// ============================================================================
 //  UI helpers / theme
 // ============================================================================
 static float g_U = 1.0f;                           // layout unit (dpi * user scale)
@@ -701,6 +1311,7 @@ static ImGuiID g_bindActive = 0;
 static bool g_bindReady = false;
 
 static std::string VkName(int vk) {
+    if (vk <= 0) return "NOT SET";
     switch (vk) {
     case VK_LBUTTON: return "MOUSE 1";
     case VK_RBUTTON: return "MOUSE 2";
@@ -737,6 +1348,7 @@ static bool KeyBind(const char* id, int* vk, bool allowMouse) {
     }
     const bool clicked = GhostButton(text.c_str(), ImVec2(-FLT_MIN, 0));
     if (binding) ImGui::PopStyleColor(2);
+    else if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) { *vk = 0; changed = true; }
     ImGui::PopID();
     if (clicked && !binding) { g_bindActive = gid; g_bindReady = false; }
     else if (binding) {
@@ -997,7 +1609,8 @@ static void PageOverview(Settings& s, float W) {
         for (int i = 0; i < 60; ++i) {
             const float hh = g_hist[i] > 0 ? std::max(4.f, height * g_hist[i] / mx) : 2.f;
             const ImVec2 a(p.x + i * bw + 1.f, p.y + height - hh), b(p.x + (i + 1) * bw - 1.f, p.y + height);
-            dl->AddRectFilled(a, b, g_hist[i] > 0 ? U32(g_accent) : U32(g_accent, 0.35f), 2.f);        }
+            dl->AddRectFilled(a, b, g_hist[i] > 0 ? U32(g_accent) : U32(g_accent, 0.35f), 2.f);
+        }
         ImGui::Dummy(ImVec2(width, height));
         Label("60 S AGO  ->  NOW");
     }
@@ -1234,6 +1847,110 @@ static void PageTiming(Settings& s, float W) {
     EndCard();
 }
 
+static void PageMusic(Settings& s, float W) {
+    const float sp = ImGui::GetStyle().ItemSpacing.x;
+    Heading("NOW PLAYING.", "A CLICK-THROUGH MUSIC POP-UP ON YOUR MAIN MONITOR");
+    auto Row = [](const char* id, bool* v, const char* label) {
+        ImGui::AlignTextToFramePadding();
+        Toggle(id, v);
+        ImGui::SameLine();
+        ImGui::TextUnformatted(label);
+    };
+
+    if (BeginCard("##npmod", "MODULE", W)) {
+        ImGui::AlignTextToFramePadding();
+        Toggle("##npen", &s.npEnabled);
+        ImGui::SameLine();
+        ImGui::PushFont(g_fontBold); ImGui::TextUnformatted("ENABLE NOW PLAYING OVERLAY"); ImGui::PopFont();
+        bool has = false;
+        std::wstring wt, wa;
+        {
+            std::lock_guard<std::mutex> lk(g_mediaMutex);
+            has = g_media.hasSession; wt = g_media.title; wa = g_media.artist;
+        }
+        std::string info;
+        if (!s.npEnabled) info = "MODULE IS OFF";
+        else if (!has) info = "NO ACTIVE MEDIA SESSION - START A SONG IN ANY PLAYER";
+        else info = "NOW: " + ToUtf8(wa.empty() ? wt : wa + L" - " + wt);
+        Label(info.c_str());
+        bool demo = g_ovDemo.load();
+        Row("##npdemo", &demo, "SHOW DEMO CARD (TO PLACE THE OVERLAY)");
+        g_ovDemo = demo;
+        if (ImGui::BeginTable("##npc", 4, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); if (GhostButton("PREVIOUS", ImVec2(-FLT_MIN, 0))) SendMediaKey(VK_MEDIA_PREV_TRACK);
+            ImGui::TableNextColumn(); if (GhostButton("PLAY / PAUSE", ImVec2(-FLT_MIN, 0))) SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+            ImGui::TableNextColumn(); if (GhostButton("NEXT", ImVec2(-FLT_MIN, 0))) SendMediaKey(VK_MEDIA_NEXT_TRACK);
+            ImGui::TableNextColumn(); if (GhostButton("MUTE", ImVec2(-FLT_MIN, 0))) SendMediaKey(VK_VOLUME_MUTE);
+            ImGui::EndTable();
+        }
+    }
+    EndCard();
+
+    const float wl = (W - sp) * 0.5f, wr = W - sp - wl;
+    if (BeginCard("##nplay", "LAYOUT", wl, "MAIN MONITOR")) {
+        Label("POSITION");
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                const int idx = r * 3 + c;
+                ImGui::PushID(idx);
+                const bool sel = s.npAnchor == idx;
+                if (sel) ImGui::PushStyleColor(ImGuiCol_Button, g_accent);
+                if (ImGui::Button("##a", ImVec2(44 * g_U, 26 * g_U))) s.npAnchor = idx;
+                if (sel) ImGui::PopStyleColor();
+                ImGui::PopID();
+                if (c < 2) ImGui::SameLine();
+            }
+        }
+        if (s.npAnchor == 9) Label("CUSTOM POSITION (DRAGGED) - PICK A FIELD ABOVE TO SNAP BACK");
+        else Label("HOLD ALT AND DRAG THE CARD TO PLACE IT FREELY");
+        if (ImGui::BeginTable("##npl", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); SliderRow("MARGIN X", &s.npMarginX, 0, 600, "%d px", "Distance from the left/right screen edge.");
+            ImGui::TableNextColumn(); SliderRow("MARGIN Y", &s.npMarginY, 0, 600, "%d px", "Distance from the top/bottom screen edge.");
+            ImGui::TableNextColumn(); SliderRow("SCALE", &s.npScale, 50, 250, "%d %%");
+            ImGui::TableNextColumn(); SliderRow("OPACITY", &s.npOpacity, 20, 100, "%d %%");
+            ImGui::EndTable();
+        }
+    }
+    EndCard();
+    ImGui::SameLine();
+    if (BeginCard("##nplook", "LOOK", wr)) {
+        Label("ACCENT");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        const char* modes[3] = { "SPOTIFY GREEN", "ALBUM COLOR", "APP ACCENT" };
+        if (ImGui::BeginCombo("##npac", modes[std::clamp(s.npAccentMode, 0, 2)])) {
+            for (int i = 0; i < 3; ++i) if (ImGui::Selectable(modes[i], s.npAccentMode == i)) s.npAccentMode = i;
+            ImGui::EndCombo();
+        }
+        Label("TEXT COLOR");
+        float tc[3] = { s.npTextR / 255.f, s.npTextG / 255.f, s.npTextB / 255.f };
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::ColorEdit3("##nptc", tc, ImGuiColorEditFlags_NoLabel)) {
+            s.npTextR = (int)(tc[0] * 255.f + 0.5f); s.npTextG = (int)(tc[1] * 255.f + 0.5f); s.npTextB = (int)(tc[2] * 255.f + 0.5f);
+        }
+        Row("##nptint", &s.npTint, "TINT CARD WITH THE COVER COLOR");
+        Row("##npsh", &s.npShadow, "SOFT SHADOW");
+        Row("##npeq", &s.npShowEq, "ANIMATED EQUALIZER");
+        Row("##nppa", &s.npShowPaused, "SHOW WHEN PAUSED");
+        Row("##nplu", &s.npLookup, "ONLINE COVER LOOKUP (ONLY NETWORK CALL)");
+        Tip("If the player gives no cover, the iTunes Search API is asked once per track and the image is cached on disk.");
+    }
+    EndCard();
+
+    if (BeginCard("##nphk", "GLOBAL HOTKEYS", W, "RIGHT-CLICK A KEY TO CLEAR IT")) {
+        if (ImGui::BeginTable("##nph", 5, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); Label("TOGGLE OVERLAY"); KeyBind("##npk1", &s.npToggleVk, true);
+            ImGui::TableNextColumn(); Label("PLAY / PAUSE"); KeyBind("##npk2", &s.npPlayVk, true);
+            ImGui::TableNextColumn(); Label("NEXT TRACK"); KeyBind("##npk3", &s.npNextVk, true);
+            ImGui::TableNextColumn(); Label("PREVIOUS TRACK"); KeyBind("##npk4", &s.npPrevVk, true);
+            ImGui::TableNextColumn(); Label("MUTE"); KeyBind("##npk5", &s.npMuteVk, true);
+            ImGui::EndTable();
+        }
+        Label("THE KEYS CONTROL WHATEVER THE OS MEDIA SESSION IS PLAYING (SPOTIFY, BROWSER, VLC ...).");
+        Label("EXCLUSIVE FULLSCREEN COVERS THE OVERLAY - USE BORDERLESS WINDOWED IN GAMES.");
+    }
+    EndCard();
+}
+
 static void PageSettings(Settings& s, float W, HWND hwnd) {
     const float sp = ImGui::GetStyle().ItemSpacing.x;
     Heading("YOUR SPACE.", "PROFILES, LOOK AND GENERAL OPTIONS");
@@ -1338,12 +2055,12 @@ static ImFont* LoadFont(ImGuiIO& io, const std::string& path, float px) {
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
-    g_minW = (int)(960 * dpi); g_minH = (int)(660 * dpi);
+    g_minW = (int)(1040 * dpi); g_minH = (int)(660 * dpi);
 
     WNDCLASSEX wc{ sizeof(WNDCLASSEX), CS_CLASSDC, WndProc, 0, 0, hInstance, nullptr, nullptr, nullptr, nullptr, _T("PixelTriggerWnd"), nullptr };
     RegisterClassEx(&wc);
     g_hwnd = CreateWindow(wc.lpszClassName, _T("PixelTrigger | Color automation"), WS_OVERLAPPEDWINDOW,
-        100, 60, (int)(1040 * dpi), (int)(760 * dpi), nullptr, nullptr, wc.hInstance, nullptr);
+        100, 60, (int)(1120 * dpi), (int)(780 * dpi), nullptr, nullptr, wc.hInstance, nullptr);
     if (!CreateDeviceD3D(g_hwnd)) { CleanupDeviceD3D(); UnregisterClass(wc.lpszClassName, wc.hInstance); return 1; }
 
     // dark title bar (Windows 10 2004+ / 11)
@@ -1355,7 +2072,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     // profile directory next to the exe
     { char path[MAX_PATH]; GetModuleFileNameA(nullptr, path, MAX_PATH);
       std::string dir(path); dir = dir.substr(0, dir.find_last_of("\\/"));
-      g_profileDir = dir + "\\profiles"; CreateDirectoryA(g_profileDir.c_str(), nullptr); }
+      g_profileDir = dir + "\\profiles"; CreateDirectoryA(g_profileDir.c_str(), nullptr);
+      g_cacheDir = dir + "\\cache"; CreateDirectoryA(g_cacheDir.c_str(), nullptr); }
     LoadSettings(ProfilePath("_last"), g_settings);
 
     IMGUI_CHECKVERSION(); ImGui::CreateContext();
@@ -1377,9 +2095,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     ImGui_ImplWin32_Init(g_hwnd); ImGui_ImplDX11_Init(g_device, g_context);
+    Gdiplus::GdiplusStartupInput gsi; ULONG_PTR gdipToken = 0;
+    Gdiplus::GdiplusStartup(&gdipToken, &gsi, nullptr);
+    OverlayCreate(hInstance);
+    std::thread mediaThread(MediaWorker);
     std::thread worker(Worker);
 
-    const char* tabNames[5] = { "OVERVIEW", "DETECTION", "COLORS", "TIMING", "SETTINGS" };
+    const char* tabNames[6] = { "OVERVIEW", "DETECTION", "COLORS", "TIMING", "MUSIC", "SETTINGS" };
     int tab = 0;
     float lastScale = -1.f; int lastAccent = -1; bool lastTop = false;
     bool hotPrev = false;
@@ -1421,15 +2143,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         UpdateEyedropper(s);
         UpdateStats();
 
+        // ---- Now Playing module: hotkeys, drag result, overlay ----
+        g_npWanted = s.npEnabled;
+        g_npLookup = s.npLookup;
+        if (g_ovDragPending.exchange(false)) { s.npAnchor = 9; s.npCustomX = g_ovDragX; s.npCustomY = g_ovDragY; }
+        {
+            static bool pTog = false, pPlay = false, pNext = false, pPrev = false, pMute = false;
+            const bool typing = io.WantTextInput || g_bindActive != 0;
+            auto edge = [&](int vk, bool& prev) {
+                const bool d = vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+                const bool r = d && !prev; prev = d;
+                return r && !typing;
+            };
+            if (edge(s.npToggleVk, pTog)) { s.npEnabled = !s.npEnabled; Toast(s.npEnabled ? "Now Playing overlay on" : "Now Playing overlay off"); }
+            if (edge(s.npPlayVk, pPlay)) SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+            if (edge(s.npNextVk, pNext)) SendMediaKey(VK_MEDIA_NEXT_TRACK);
+            if (edge(s.npPrevVk, pPrev)) SendMediaKey(VK_MEDIA_PREV_TRACK);
+            if (edge(s.npMuteVk, pMute)) SendMediaKey(VK_VOLUME_MUTE);
+        }
+        OverlayTick(s, io.DeltaTime, dpi, g_accent);
+
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         ImGui::PushFont(g_fontBody);
 
         pageAlpha = std::min(1.f, pageAlpha + io.DeltaTime * 5.f);
         g_wantPreview = (tab == 1 || tab == 2);
         if (io.KeyCtrl)
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
                 if (tab != i && ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + i), false)) {
-                    tab = i; pageAlpha = 0.f; if (i == 4) g_profilesDirty = true;
+                    tab = i; pageAlpha = 0.f; if (i == 5) g_profilesDirty = true;
                 }
 
         // background gradient
@@ -1463,10 +2205,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             ImGui::PopFont();
             ImGui::SameLine(0, 22 * g_U);
             ImGui::SetCursorPosY(y0);
-            float tabX[5] = {}, tabW[5] = {}, tabBottom = 0.f;
-            for (int i = 0; i < 5; ++i) {
+            float tabX[6] = {}, tabW[6] = {}, tabBottom = 0.f;
+            for (int i = 0; i < 6; ++i) {
                 if (TabButton(tabNames[i], tab == i, &tabX[i], &tabW[i], &tabBottom)) {
-                    if (tab != i) { tab = i; pageAlpha = 0.f; if (i == 4) g_profilesDirty = true; }
+                    if (tab != i) { tab = i; pageAlpha = 0.f; if (i == 5) g_profilesDirty = true; }
                 }
                 ImGui::SameLine(0, 8 * g_U);
             }
@@ -1527,7 +2269,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             case 1: PageDetection(s, W); break;
             case 2: PageColors(s, W); break;
             case 3: PageTiming(s, W); break;
-            case 4: PageSettings(s, W, g_hwnd); break;
+            case 4: PageMusic(s, W); break;
+            case 5: PageSettings(s, W, g_hwnd); break;
             }
             ImGui::Dummy(ImVec2(0, 10 * g_U));
         }
@@ -1563,6 +2306,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     g_running = false; g_shutdown = true;
     if (worker.joinable()) worker.join();
+    if (mediaThread.joinable()) mediaThread.join();
+    OverlayDestroy();
+    Gdiplus::GdiplusShutdown(gdipToken);
     { std::lock_guard<std::mutex> lock(g_settingsMutex); SaveSettings(ProfilePath("_last"), g_settings); }
     ReleasePreviewTexture();
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
