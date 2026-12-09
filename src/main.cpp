@@ -853,16 +853,16 @@ static void OvSetArt(const std::vector<uint8_t>& bytes) {
             gc.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
             gc.DrawImage(srcBmp, Gdiplus::Rect(0, 0, 256, 256), (w - side) / 2, (h - side) / 2, side, side, Gdiplus::UnitPixel);
         }
-        Gdiplus::Bitmap small(8, 8, PixelFormat32bppARGB);
+        Gdiplus::Bitmap smallBmp(8, 8, PixelFormat32bppARGB);
         {
-            Gdiplus::Graphics gs(&small);
+            Gdiplus::Graphics gs(&smallBmp);
             gs.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
             gs.DrawImage(copy, Gdiplus::Rect(0, 0, 8, 8), 0, 0, 256, 256, Gdiplus::UnitPixel);
         }
         float sr = 0, sg = 0, sb = 0, best = -1.f, vr = 0, vg = 0, vb = 0;
         for (int y = 0; y < 8; ++y)
             for (int x = 0; x < 8; ++x) {
-                Gdiplus::Color c; small.GetPixel(x, y, &c);
+                Gdiplus::Color c; smallBmp.GetPixel(x, y, &c);
                 const float r = c.GetR(), g = c.GetG(), b = c.GetB();
                 sr += r; sg += g; sb += b;
                 const float mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
